@@ -835,6 +835,8 @@ impl Player {
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
         let mut failed = 0;
+        // Buffers their recorded heap refused ([`Place::Placed`] below).
+        let mut alone = 0u32;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
@@ -855,14 +857,36 @@ impl Player {
             let result = unsafe {
                 match &r.place {
                     Place::Placed { heap, offset } => match self._heaps.get(heap) {
-                        Some(h) => self.device.CreatePlacedResource(
-                            h,
-                            *offset,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            clear,
-                            &mut made,
-                        ),
+                        Some(h) => {
+                            let placed = self.device.CreatePlacedResource(
+                                h,
+                                *offset,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                clear,
+                                &mut made,
+                            );
+                            // A heap opened from memory is known to the
+                            // recorder by its address alone: one let go and
+                            // another opened where it stood are one heap to
+                            // it, with the first's size. A buffer the heap
+                            // refuses gets memory of its own, of the kind.
+                            match self.frame.heaps.iter().find(|of| of.id == *heap) {
+                                Some(of) if placed.is_err() && is_buffer => {
+                                    alone += 1;
+                                    made = None;
+                                    self.device.CreateCommittedResource(
+                                        &props(&of.props, only.is_empty()),
+                                        D3D12_HEAP_FLAG_NONE,
+                                        &desc,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                        None,
+                                        &mut made,
+                                    )
+                                }
+                                _ => placed,
+                            }
+                        }
                         None => Err(windows::core::Error::empty()),
                     },
                     Place::Committed { props: p, flags } => {
@@ -948,6 +972,11 @@ impl Player {
         }
         if failed > 0 {
             bail!("{failed} resources could not be made again; the incomplete frame is not submitted");
+        }
+        if alone > 0 {
+            self.notes.push(format!(
+                "{alone} buffers were refused by the heap recorded for them and lie in memory of their own"
+            ));
         }
         if buffers != Buffers::AsRecorded {
             self.notes.push(format!(
