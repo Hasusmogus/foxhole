@@ -9347,12 +9347,27 @@ impl Batch {
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
-        let copied = shadow.update(from, to - from);
+        // With the count of kinds: a range with a hole is brought up to date
+        // in two calls, up to its first hole and from there, each timed.
+        let kinds = refresh_kinds().then(|| (shadow.refresh_kind(from, to - from), std::time::Instant::now()));
+        let (copied, head) = match kinds {
+            Some(((_, mapped, _), begun)) if mapped > 0 && mapped < to - from => {
+                let first = shadow.update(from, mapped);
+                let head_ns = begun.elapsed().as_nanos() as u64;
+                (first + shadow.update(from + mapped, to - from - mapped), Some((head_ns, first as u64)))
+            }
+            _ => (shadow.update(from, to - from), None),
+        };
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        if let Some(((kind, mapped, run), begun)) = kinds {
+            let ns = begun.elapsed().as_nanos() as u64;
+            let (head_ns, head_copied) = head.unwrap_or((ns, copied as u64));
+            note_refresh_kind(kind, [ns, copied as u64, (to - from) as u64, mapped as u64, run as u64, head_ns, head_copied]);
+        }
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -10235,6 +10250,62 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+}
+
+/// `VICTORY_REFRESH_KINDS=1` (a count, off by default): the refreshes of
+/// copies at submission by the kind of copy and of the title memory under
+/// the range asked for ([`crate::shadow::Shadow::refresh_kind`]), said
+/// every 65,536 refreshes: jobs, their time on all threads, the bytes
+/// copied, the bytes asked about, those views hold from the range's start to
+/// its first hole and those in the first run of a section, and the time and
+/// bytes copied up to that hole, all since the line before. With it on, a
+/// range with a hole is brought up to date in two calls (`Host::update`).
+/// It says how much of that work title memory used in place would take
+/// away, and whether the ranges are runs of a section (one placed buffer
+/// each).
+fn refresh_kinds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_KINDS").is_some_and(|v| v == "1"))
+}
+
+fn note_refresh_kind(kind: usize, [ns, copied, asked, mapped, run, head_ns, head_copied]: [u64; 7]) {
+    use std::fmt::Write;
+    const KINDS: usize = crate::shadow::REFRESH_KINDS;
+    static SUMS: [[std::sync::atomic::AtomicU64; 8]; KINDS] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; KINDS];
+    static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let sums = &SUMS[kind.min(KINDS - 1)];
+    for (sum, more) in sums.iter().zip([1, ns, copied, asked, mapped, run, head_ns, head_copied]) {
+        sum.fetch_add(more, Ordering::Relaxed);
+    }
+    if JOBS.fetch_add(1, Ordering::Relaxed) % 65_536 != 65_535 {
+        return;
+    }
+    let seconds = {
+        let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        since.replace(now).map_or(0.0, |before| (now - before).as_secs_f64())
+    };
+    let mut text = String::new();
+    for (kind, sums) in SUMS.iter().enumerate() {
+        let [jobs, ns, copied, asked, mapped, run, head_ns, head_copied] = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| sums[i].swap(0, Ordering::Relaxed));
+        if jobs > 0 {
+            let _ = write!(
+                text,
+                "; {}: {jobs} jobs, {:.1} ms, {:.1} MB copied, {:.1} MB asked about, {:.1} MB mapped from the start, {:.1} MB in the first run, \
+                 {:.1} ms and {:.1} MB copied up to the first hole",
+                crate::shadow::refresh_kind_name(kind),
+                ns as f64 / 1e6,
+                copied as f64 / 1048576.0,
+                asked as f64 / 1048576.0,
+                mapped as f64 / 1048576.0,
+                run as f64 / 1048576.0,
+                head_ns as f64 / 1e6,
+                head_copied as f64 / 1048576.0
+            );
+        }
+    }
+    tracing::info!("refreshes of copies by kind (VICTORY_REFRESH_KINDS=1), the last 65536 in {seconds:.1} s{text}");
 }
 
 impl Meter {

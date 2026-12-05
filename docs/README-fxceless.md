@@ -114,8 +114,12 @@ Tools and diagnostics:
   build that does not touch the translator starts warm.
 - Counters, all off or diagnostics-only: `VICTORY_MERGE_RACE=1` (title bytes
   a copy-back is about to put back to older values: none found in 138,000
-  copy-backs), `VICTORY_WALLS_TRACE`, `VICTORY_CARD_ACCOUNTING`, and a census
-  of the copies the texture sweep never lets go.
+  copy-backs), `VICTORY_WALLS_TRACE`, `VICTORY_CARD_ACCOUNTING`, a census
+  of the copies the texture sweep never lets go, and
+  `VICTORY_REFRESH_KINDS=1` (the refreshes of copies at submission by the
+  kind of copy and of the title memory under it: jobs, time, bytes copied
+  and asked about, and how much of each range is mapped before its first
+  hole).
 
 ### What this fork changed (summary)
 

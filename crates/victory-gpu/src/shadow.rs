@@ -758,6 +758,28 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     made
 }
 
+/// The kinds [`Shadow::refresh_kind`] tells apart, and the last: in place.
+pub(crate) const REFRESH_KINDS: usize = 21;
+
+/// What a kind of [`Shadow::refresh_kind`] is, in words.
+pub(crate) fn refresh_kind_name(kind: usize) -> String {
+    if kind >= REFRESH_KINDS - 1 {
+        return "in place (nothing done)".to_owned();
+    }
+    format!(
+        "{} {} over {}",
+        if kind >= 10 { "window" } else { "title buffer" },
+        if kind % 10 >= 5 { "with a side on the card" } else { "in the PC's memory" },
+        [
+            "one run of a section",
+            "view memory from several places",
+            "view memory with holes whose mapped start is one run",
+            "view memory with holes whose mapped start is from several places",
+            "no view (private memory)"
+        ][kind % 5]
+    )
+}
+
 /// Whether windows outside buffers have two sides too, so that submissions
 /// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
 /// off by default: it takes the windows' bytes again, 3.3 GB in capture
@@ -4033,6 +4055,31 @@ impl Shadow {
             }
             Ok(Some(runs))
         })
+    }
+
+    /// For `VICTORY_REFRESH_KINDS=1` (`crate::host`): which kind of copy
+    /// this is and what title memory lies under `[address, address + len)`
+    /// ([`refresh_kind_name`]); then the bytes of it that views hold before
+    /// the first hole, and those of them in the first run of a section
+    /// (both `len` where no view is).
+    pub(crate) fn refresh_kind(&self, address: usize, len: usize) -> (usize, usize, usize) {
+        if self.place.is_some() {
+            return (REFRESH_KINDS - 1, len, len);
+        }
+        let (mut mapped, mut run) = (len, len);
+        let under = match crate::inplace::cover(address, len.max(1)) {
+            crate::inplace::Cover::Run(..) => 0,
+            crate::inplace::Cover::Scattered => {
+                (mapped, run) = crate::inplace::mapped_run(address, len);
+                1
+            }
+            crate::inplace::Cover::Holes => {
+                (mapped, run) = crate::inplace::mapped_run(address, len);
+                if run == mapped { 2 } else { 3 }
+            }
+            crate::inplace::Cover::None => 4,
+        };
+        (usize::from(self.window) * 10 + usize::from(self.card.is_some()) * 5 + under, mapped, run)
     }
 
     /// At submission: copies what changed of `[address, address + len)`

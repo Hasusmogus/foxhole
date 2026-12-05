@@ -564,6 +564,31 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// For `VICTORY_REFRESH_KINDS=1`: of `[at, at + len)`, the bytes views hold
+/// from `at` to the first address none holds, and how many of those follow
+/// one another in one section as they do in memory (the first run).
+pub(crate) fn mapped_run(at: usize, len: usize) -> (usize, usize) {
+    let v = views();
+    let views = &v.views;
+    let end = at + len.max(1);
+    let Some((&base, &(bytes, section, offset))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
+        return (0, 0);
+    };
+    let first = (section, offset + (at - base) as u64);
+    let (mut reached, mut run, mut one) = (base + bytes, 0, true);
+    while reached < end {
+        let Some(&(bytes, s, o)) = views.get(&reached) else {
+            break;
+        };
+        if one && !(s == first.0 && o == first.1 + (reached - at) as u64) {
+            (one, run) = (false, reached - at);
+        }
+        reached += bytes;
+    }
+    let mapped = reached.min(end) - at;
+    (mapped, if one { mapped } else { run })
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
