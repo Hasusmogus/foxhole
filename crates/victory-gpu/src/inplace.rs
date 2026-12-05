@@ -189,12 +189,20 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
+    freeing(at, len, true);
+}
+
+/// [`title_memory_freeing`]; `mirrors`: also what is in place through a
+/// mirror of its pages (`crate::mirror`). Not for a page the title only
+/// unmaps: its mirror shows on what the title no longer reads there, and
+/// a page mapped there later is told of.
+pub(crate) fn freeing(at: usize, len: usize, mirrors: bool) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+    let gone = crate::shadow::in_place_let_go(at as u64, len as u64, mirrors);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
@@ -348,6 +356,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
     }
+    // A mirror made of this range between the telling of the change
+    // (`crate::title_memory_remapped`) and this has a filler page here.
+    crate::mirror::changed(at, len);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -562,6 +573,36 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+/// For a mirror of `[at, at + len)` (`crate::mirror`; both on 64 KiB
+/// lines): what each run of its pages shows, in order, as (section, offset
+/// in it, bytes); section 0 where no view is. `None` if no view is there
+/// at all, if a view does not lie on 64 KiB lines, or if a section there
+/// was not made committed (its pages may not be there to be opened).
+pub(crate) fn mirror_plan(at: usize, len: usize) -> Option<Vec<(usize, u64, usize)>> {
+    let v = views();
+    let mut plan: Vec<(usize, u64, usize)> = Vec::new();
+    let mut page = at;
+    while page < at + len {
+        let shown = v.views.range(..=page).next_back().filter(|(base, view)| *base + view.0 > page);
+        let (section, offset) = match shown {
+            Some((&base, &(bytes, section, offset))) => {
+                if base % K64 != 0 || bytes % K64 != 0 || offset % K64 as u64 != 0 || section == 0 {
+                    return None;
+                }
+                (section, offset + (page - base) as u64)
+            }
+            None => (0, 0),
+        };
+        match plan.last_mut() {
+            Some(run) if run.0 == section && (section == 0 || run.1 + run.2 as u64 == offset) => run.2 += K64,
+            _ => plan.push((section, offset, K64)),
+        }
+        page += K64;
+    }
+    let committed = |section: usize| v.sections.iter().any(|s| s.0 == section && s.2);
+    (plan.iter().any(|run| run.0 != 0) && plan.iter().all(|run| run.0 == 0 || committed(run.0))).then_some(plan)
 }
 
 /// For `VICTORY_REFRESH_KINDS=1`: of `[at, at + len)`, the bytes views hold
@@ -901,6 +942,12 @@ pub(crate) struct Probe {
     /// A section made with `SEC_RESERVE` (as `xmem` makes the page pool)
     /// was refused.
     pub(crate) reserved_section_refused: bool,
+    /// A range of ours made of many one-page views of a section, in the
+    /// order a title range shows its pages (a mirror), opens as one heap;
+    /// a buffer over it shows the GPU the title range's bytes.
+    pub(crate) mirror_reads: bool,
+    /// What the GPU writes through it the CPU reads in the title's views.
+    pub(crate) mirror_writes: bool,
 }
 
 /// Tries the openings on memory of the probe's own, made the way `xmem`
@@ -932,14 +979,15 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     unsafe {
         private(&mut p, &mut rig);
         section(&mut p, &mut rig);
+        mirror(&mut p, &mut rig);
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
     }
     p.lines.push(format!(
         "VERDICT: private memory in place: reads {}, writes {}; the page pool's section in place: reads {}, writes {}, whatever the views do {}; \
-         a reserved section is refused {} (the pool must be made committed to be opened)",
-        p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused
+         a reserved section is refused {} (the pool must be made committed to be opened); a mirror of scattered pages in place: reads {}, writes {}",
+        p.part_reads, p.part_writes, p.section_reads, p.section_writes, p.section_outlives_views, p.reserved_section_refused, p.mirror_reads, p.mirror_writes
     ));
     p
 }
@@ -1094,6 +1142,175 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
         // The placeholder was split in two: each half is released.
         mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
         mem::VirtualFree(hole.add(8 * K64).cast(), 0, mem::MEM_RELEASE);
+    }
+}
+
+/// Maps `pages` (64 KiB pages of `section`, by number; `None`: `filler`'s
+/// one page, or nothing where `filler` is null) one view each, in that
+/// order, into a placeholder of its own. The base, or null.
+unsafe fn page_views(section: *mut c_void, filler: *mut c_void, pages: &[Option<usize>]) -> *mut u8 {
+    // SAFETY (the whole function): a placeholder made here, split page by
+    // page; each view replaces one page of it.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        let base = mem::VirtualAlloc2(process, std::ptr::null(), pages.len() * K64, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+            .cast::<u8>();
+        if base.is_null() {
+            return base;
+        }
+        for (i, page) in pages.iter().enumerate() {
+            let at = base.add(i * K64);
+            if i + 1 < pages.len() {
+                mem::VirtualFree(at.cast(), K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+            }
+            let (from, offset) = match page {
+                Some(page) => (section, (page * K64) as u64),
+                None if !filler.is_null() => (filler, 0),
+                None => continue,
+            };
+            let view = mem::MapViewOfFile3(from, process, at.cast(), offset, K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+            if view.Value.is_null() {
+                page_views_gone(base, pages.len());
+                return std::ptr::null_mut();
+            }
+        }
+        base
+    }
+}
+
+/// Lets go of what [`page_views`] made: views and placeholders alike.
+unsafe fn page_views_gone(base: *mut u8, pages: usize) {
+    // SAFETY: the pages of a placeholder of ours, each a view or a
+    // placeholder of one page; one of the two calls takes it.
+    unsafe {
+        for i in 0..pages {
+            let at = base.add(i * K64);
+            if mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: at.cast() }) == 0 {
+                mem::VirtualFree(at.cast(), 0, mem::MEM_RELEASE);
+            }
+        }
+    }
+}
+
+/// The page pool as the title uses it: a range whose 64 KiB pages are
+/// views of pages from all over a section, with a page that has none.
+/// Beside it a mirror: a range of ours with one view per page of the same
+/// section pages in the same order, a filler page where the title has
+/// none, opened as ONE heap (`OpenExistingHeapFromAddress1` over many
+/// views). Whether the host takes that, whether a buffer over it shows
+/// the title range's bytes and takes writes, what it costs to make, and
+/// what happens when a page of the mirror is mapped anew under the heap.
+unsafe fn mirror(p: &mut Probe, rig: &mut Rig) {
+    /// A window's worth: 4 MiB.
+    const PAGES: usize = 64;
+    const POOL: usize = 256;
+    // SAFETY (the whole function): the sections and views made below.
+    unsafe {
+        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        let pool = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, (POOL * K64) as u32, std::ptr::null());
+        let filler = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, 0, K64 as u32, std::ptr::null());
+        if pool.is_null() || filler.is_null() {
+            p.lines.push("a mirror: no sections to try with".to_owned());
+            return;
+        }
+        // Pages from all over the pool, none next to the one before; the
+        // title has nothing at pages 20 and 41.
+        let pages: Vec<Option<usize>> = (0..PAGES).map(|i| (i != 20 && i != 41).then_some((i * 37 + 11) % POOL)).collect();
+        let title = page_views(pool, std::ptr::null_mut(), &pages);
+        let started = std::time::Instant::now();
+        let ours = page_views(pool, filler, &pages);
+        let mapped_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if title.is_null() || ours.is_null() {
+            p.lines.push("a mirror: no views to try with".to_owned());
+            return;
+        }
+        for (i, page) in pages.iter().enumerate() {
+            if page.is_some() {
+                fill(title.add(i * K64), K64, i as u8);
+            }
+        }
+        let started = std::time::Instant::now();
+        let opened = open(&rig.device, From::Part(ours as usize, PAGES * K64));
+        let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
+        p.lines.push(format!(
+            "a mirror: {PAGES} one-page views of scattered pages of a committed section in a title range's order, a filler page at its two holes, \
+             mapped in {mapped_ms:.2} ms; all of it as one heap (OpenExistingHeapFromAddress1 over many views): {} in {opened_ms:.2} ms",
+            hr(&opened)
+        ));
+        if let Ok(heap) = &opened {
+            let placed = place(&rig.device, heap, 0, (PAGES * K64) as u64);
+            p.lines.push(format!("  a buffer placed over all of it: {}", hr(&placed)));
+            if let Ok(buffer) = &placed {
+                let shows = |rig: &mut Rig, skip: &[usize]| {
+                    rig.fetch(buffer, 0, PAGES * K64).is_ok_and(|got| {
+                        pages.iter().enumerate().all(|(i, page)| page.is_none() || skip.contains(&i) || same(title.add(i * K64), &got[i * K64..(i + 1) * K64]))
+                    })
+                };
+                let first = shows(rig, &[]);
+                for (i, page) in pages.iter().enumerate() {
+                    if page.is_some() {
+                        fill(title.add(i * K64), K64, (i as u8) ^ 0x80);
+                    }
+                }
+                let second = shows(rig, &[]);
+                p.mirror_reads = first && second;
+                // A write across the pages 7 and 8, far apart in the pool.
+                let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x6b).collect();
+                let copied = rig.store(buffer, (7 * K64 + K64 / 2) as u64, &new).is_ok() && same(title.add(7 * K64 + K64 / 2), &new);
+                title.add(3 * K64).cast::<[u32; 3]>().write([40, 2, 0]);
+                let shaded = rig.shade(buffer.GetGPUVirtualAddress() + (3 * K64) as u64);
+                let shader = shaded.is_ok() && title.add(3 * K64).cast::<[u32; 3]>().read()[2] == 42;
+                p.mirror_writes = copied && shader;
+                // The guard of `watch.rs` on the title's view of a page.
+                let mut old = 0;
+                let guarded = mem::VirtualProtect(title.add(9 * K64).cast(), K64, mem::PAGE_READONLY, &mut old) != 0;
+                let through = rig.store(buffer, (9 * K64) as u64, &new).is_ok() && same(title.add(9 * K64), &new);
+                p.lines.push(format!(
+                    "  the GPU reads the title range's bytes: {first}; and those written afterwards: {second}; the CPU reads in the title's views what the GPU wrote: \
+                     by a copy across two pages {copied}, by a shader through unordered access {shader} ({}); the title's view of a page made read-only {guarded}, \
+                     and the GPU writes it all the same {through}",
+                    hr(&shaded)
+                ));
+                // The title maps another page at page 30 of its range: the
+                // mirror's page 30 follows, under the standing heap.
+                let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+                let other = 200usize;
+                let remap = |base: *mut u8| {
+                    let at = mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base.add(30 * K64).cast() };
+                    let unmapped = mem::UnmapViewOfFile2(process, at, mem::MEM_PRESERVE_PLACEHOLDER) != 0;
+                    let view = mem::MapViewOfFile3(pool, process, at.Value, (other * K64) as u64, K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                    (unmapped, !view.Value.is_null())
+                };
+                let title_remapped = remap(title);
+                let started = std::time::Instant::now();
+                let ours_remapped = remap(ours);
+                let remap_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if title_remapped == (true, true) {
+                    fill(title.add(30 * K64), K64, 0xc3);
+                }
+                let stale = !shows(rig, &[]) && shows(rig, &[30]);
+                p.lines.push(format!(
+                    "  another page mapped at one place of the title range (unmapped, mapped) {title_remapped:?}; the same in the mirror under the standing heap \
+                     {ours_remapped:?} in {remap_ms:.2} ms; the buffer then shows the new page {}, the old one still {stale}",
+                    shows(rig, &[])
+                ));
+            }
+            drop(placed);
+            // Opened anew after the remapping: what a change of the title's
+            // pages costs if the old heap cannot follow.
+            let started = std::time::Instant::now();
+            let again = open(&rig.device, From::Part(ours as usize, PAGES * K64));
+            let again_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let follows = again.as_ref().ok().and_then(|heap| place(&rig.device, heap, 0, (PAGES * K64) as u64).ok()).is_some_and(|buffer| {
+                rig.fetch(&buffer, 0, PAGES * K64).is_ok_and(|got| pages.iter().enumerate().all(|(i, page)| page.is_none() || same(title.add(i * K64), &got[i * K64..(i + 1) * K64])))
+            });
+            p.lines.push(format!("  the mirror opened once more beside the first heap: {} in {again_ms:.2} ms; a buffer in it shows the title range as it is now: {follows}", hr(&again)));
+        }
+        drop(opened);
+        page_views_gone(title, PAGES);
+        page_views_gone(ours, PAGES);
+        windows_sys::Win32::Foundation::CloseHandle(pool);
+        windows_sys::Win32::Foundation::CloseHandle(filler);
     }
 }
 
@@ -1542,6 +1759,24 @@ pub(crate) mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+    /// The probe on the first adapter, the card: for a run with Proton's
+    /// wine, where there is no software adapter. It only prints.
+    #[test]
+    #[ignore = "opens the card: run it alone, by name"]
+    fn card_probe_says_what_the_driver_makes_of_the_openings() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            println!("in place probe: no device");
+            return;
+        }
+        let probe = probe(&device.unwrap(), &|| None, 64);
+        for line in &probe.lines {
+            println!("in place probe: {line}");
+        }
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that

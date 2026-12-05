@@ -189,6 +189,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `crate::mirror`: set when the window was let go because the
+    /// title changed a page in it ([`Shadow::mirror_gone`]).
+    mirror_gone: std::sync::atomic::AtomicBool,
+    /// With `crate::mirror`: the views of ours the heap of `place` was
+    /// opened on. The last field: they go after the buffer and the heap.
+    mirror: Option<crate::mirror::Mirror>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3269,6 +3275,17 @@ impl Shadow {
         self.id
     }
 
+    /// Whether this was a mirrored window that is no longer what its
+    /// memory's asks find (`crate::mirror`): what kept it must ask again.
+    pub(crate) fn mirror_gone(&self) -> bool {
+        self.mirror.is_some() && self.mirror_gone.load(Ordering::Relaxed)
+    }
+
+    /// With `crate::mirror`: the range of ours it is placed over, if any.
+    pub(crate) fn mirror(&self) -> Option<&crate::mirror::Mirror> {
+        self.mirror.as_ref()
+    }
+
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
@@ -3344,6 +3361,8 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            mirror_gone: Default::default(),
+            mirror: None,
         }
     }
 
@@ -4054,6 +4073,24 @@ impl Shadow {
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
             }
             Ok(Some(runs))
+        })
+    }
+
+    /// For [`remap_count`]: `None` unless this is a window; else 0 if the
+    /// title changed a mapping inside it in this frame or the one before,
+    /// 1 if in the 60 frames before those, 2 if not and it lies over view
+    /// memory, 3 over private memory.
+    pub(crate) fn remap_class(&self) -> Option<usize> {
+        if !self.window {
+            return None;
+        }
+        let frame = crate::frame::current();
+        let last = REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).get(&self.start).copied();
+        Some(match last {
+            Some(last) if last + 1 >= frame => 0,
+            Some(last) if last + 61 >= frame => 1,
+            _ if matches!(crate::inplace::cover(self.start as usize, self.len as usize), crate::inplace::Cover::None) => 3,
+            _ => 2,
         })
     }
 
@@ -5525,21 +5562,123 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// The windows in place through a mirror (`crate::mirror`), for its check.
+pub(crate) fn mirrored() -> Vec<Arc<Shadow>> {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    map.values().filter(|shadow| shadow.mirror.is_some()).cloned().collect()
+}
+
+/// `VICTORY_REMAP_COUNT=1` (a count, off by default): how often the title
+/// changes what its pages show inside windows of title memory that are
+/// alive, said every five seconds. A window used in place through a mirror
+/// of its pages (a heap opened on views of ours) must be opened anew after
+/// every such change: the windows touched a frame are what that costs.
+pub(crate) fn remap_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_COUNT").is_some_and(|v| v == "1"))
+}
+
+/// For [`remap_count`]: by window start, the frame of the last mapping
+/// change inside it.
+static REMAPPED: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// For [`remap_count`]: refreshes of windows and their time in ns, by
+/// [`Shadow::remap_class`], since the last line.
+static REMAP_REFRESHES: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+/// For [`remap_count`]: a refresh of a window took `ns`.
+pub(crate) fn remap_refreshed(class: usize, ns: u64) {
+    REMAP_REFRESHES[class][0].fetch_add(1, Ordering::Relaxed);
+    REMAP_REFRESHES[class][1].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// For [`remap_count`]: the title maps or unmaps `[at, at + len)`.
+pub(crate) fn remap_counted(at: u64, len: u64) {
+    /// Changes, those inside a window alive, those inside one used in this
+    /// frame or the one before; the frame count and time of the last line.
+    static SUMS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    /// (Window, frame) pairs since the last line: all, and of windows used
+    /// in this frame or the one before.
+    static TOUCHED: Mutex<[std::collections::BTreeSet<(u64, u64)>; 2]> = Mutex::new([std::collections::BTreeSet::new(), std::collections::BTreeSet::new()]);
+    let end = at.saturating_add(len);
+    let frame = crate::frame::current();
+    SUMS[0].fetch_add(1, Ordering::Relaxed);
+    let alive = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut any, mut hot) = (false, false);
+        let mut remapped = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, shadow) in map.range((at.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(key, _)| key.0 + key.1 > at) {
+            any = true;
+            remapped.insert(key.0, frame);
+            touched[0].insert((key.0, frame));
+            if (shadow.used.load(Ordering::Relaxed) >> 32) + 1 >= frame {
+                hot = true;
+                touched[1].insert((key.0, frame));
+            }
+        }
+        SUMS[1].fetch_add(u64::from(any), Ordering::Relaxed);
+        SUMS[2].fetch_add(u64::from(hot), Ordering::Relaxed);
+        map.len()
+    };
+    let now = crate::host::now_ms();
+    let last = SUMS[4].load(Ordering::Relaxed);
+    if now < last + 5_000 || SUMS[4].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let frames = frame.saturating_sub(SUMS[3].swap(frame, Ordering::Relaxed)).max(1) as f64;
+    let [changes, inside, hot] = [0, 1, 2].map(|i| SUMS[i].swap(0, Ordering::Relaxed) as f64);
+    let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    let windows = touched[0].iter().map(|pair| pair.0).collect::<std::collections::BTreeSet<_>>().len();
+    let pairs = touched.map(|set| set.len() as f64);
+    let refreshes: Vec<String> = ["changed in this frame or the one before", "changed in the 60 frames before", "over view memory, not changed in 60 frames", "over private memory"]
+        .iter()
+        .zip(&REMAP_REFRESHES)
+        .map(|(name, sums)| {
+            let [jobs, ns] = [0, 1].map(|i| sums[i].swap(0, Ordering::Relaxed) as f64);
+            format!("{name}: {:.1} jobs, {:.2} ms", jobs / frames, ns / 1e6 / frames)
+        })
+        .collect();
+    if last == 0 {
+        return;
+    }
+    tracing::info!("title mapping changes: {windows} windows had one in the interval; refreshes of windows a frame, {}", refreshes.join("; "));
+    tracing::info!(
+        "title mapping changes (VICTORY_REMAP_COUNT=1), the last {:.1} s, {frames:.0} frames: {:.1} changes a frame, {:.1} inside a window alive, {:.1} inside one used in \
+         this frame or the one before; windows touched a frame: {:.2}, of those in use {:.2}; {alive} windows alive",
+        (now - last) as f64 / 1000.0,
+        changes / frames,
+        inside / frames,
+        hot / frames,
+        pairs[0] / frames,
+        pairs[1] / frames
+    );
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
 /// goes when no list and no slot holds it any more. Returns how many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+/// `mirrors`: also the windows mirrored (`crate::mirror`), which an
+/// unmapping leaves alone.
+pub(crate) fn in_place_let_go(at: u64, len: u64, mirrors: bool) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at && (mirrors || shadow.mirror.is_none()))
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+    }
+    for shadow in &gone {
+        if let Some(mirror) = &shadow.mirror {
+            shadow.mirror_gone.store(true, Ordering::Relaxed);
+            crate::mirror::let_go(shadow.start, windows::core::Interface::as_raw(&shadow.buffer) as usize, mirror);
+            crate::mirror::check_went(shadow.start, shadow, &shadow.buffer);
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -6003,6 +6142,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
+    // The title's page-mapped memory in place through a mirror of its
+    // pages (`crate::mirror`, `VICTORY_MIRROR=1`).
+    if let Some((placed, mirror)) = crate::mirror::place_for(start, len) {
+        let mut shadow = Shadow::placed(placed, start, len, true);
+        shadow.mirror = Some(mirror);
+        let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);

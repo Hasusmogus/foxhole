@@ -2304,6 +2304,21 @@ fn placeholder(block: usize) -> bool {
 /// only where the system cannot say ([`placeholder`]).
 static PLACEHOLDERS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 
+/// Whether all of `[at, at + len)` lies in placeholder reservations the
+/// runtime told of: memory whose holes are filled only by views mapped in
+/// place, each of which it tells of too.
+pub(crate) fn placeholder_reserved(at: usize, len: usize) -> bool {
+    let (mut block, end) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let p = PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner());
+    while block < end {
+        match p.range(..=block).next_back() {
+            Some((_, &reached)) if reached > block => block = reached,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// The runtime reserved `[at, at + len)` as a placeholder (`XMemVirtualAlloc`
 /// of 64 KiB pages): its holes are filled only by mapping views in place.
 pub fn title_placeholder_reserved(at: usize, len: usize) {
@@ -2328,6 +2343,7 @@ fn placeholders_gone(first: usize, end: usize) {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     holes_changed(at, len);
+    crate::mirror::changed(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -4105,7 +4121,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     holes_changed(at, len);
     crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    open(&title_memory_changed(at, len, true), at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4117,7 +4133,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     holes_changed(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = title_memory_changed(at, len);
+    let mut g = title_memory_changed(at, len, false);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
         let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4213,15 +4229,19 @@ fn forget_views(first: usize, last: usize) {
 }
 
 /// Tells what keeps track of what title memory shows; the guards, with no
-/// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+/// block of the range known unmapped. `mapped`: something new is shown
+/// there (not only taken away).
+fn title_memory_changed(at: usize, len: usize, mapped: bool) -> std::sync::RwLockWriteGuard<'static, Guards> {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
+    crate::inplace::freeing(at, len, mapped);
+    if crate::shadow::remap_count() {
+        crate::shadow::remap_counted(at as u64, len as u64);
+    }
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();

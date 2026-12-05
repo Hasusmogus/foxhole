@@ -48,6 +48,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod mirror;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod port_cbv;

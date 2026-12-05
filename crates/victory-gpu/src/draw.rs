@@ -1202,6 +1202,9 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
+    // Before the slots written are taken: those of mirrors that went join them.
+    host.follow_mirrors();
+    crate::mirror::check_heap(host);
     // Per host heap: the host copy and range each slot's buffer view
     // reads, kept from pass to pass. Only the slots written since the
     // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
@@ -1254,7 +1257,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let Some(handle) = heap.handle(index) else { return (None, None) };
         let record = if skip { crate::descriptor::record_at(handle) } else { None };
         let again = if skip {
-            kept_if_same(kept_ranges.get(index), kept_records.get(index as usize).and_then(Option::as_ref), record)
+            // (Not a range of a mirror that went: the slot is made from what
+            // its window is now, and that is what is brought up to date.)
+            kept_if_same(kept_ranges.get(index), kept_records.get(index as usize).and_then(Option::as_ref), record).filter(|((shadow, ..), _)| !shadow.mirror_gone())
         } else {
             None
         };

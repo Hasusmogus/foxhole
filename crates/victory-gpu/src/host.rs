@@ -4634,6 +4634,7 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     card_steps::log(frames);
     crate::port::log(frames);
+    crate::mirror::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
@@ -9363,6 +9364,11 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        if crate::shadow::remap_count()
+            && let Some(class) = shadow.remap_class()
+        {
+            crate::shadow::remap_refreshed(class, started.elapsed().as_nanos() as u64);
+        }
         if let Some(((kind, mapped, run), begun)) = kinds {
             let ns = begun.elapsed().as_nanos() as u64;
             let (head_ns, head_copied) = head.unwrap_or((ns, copied as u64));

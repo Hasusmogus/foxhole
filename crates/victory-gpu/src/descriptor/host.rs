@@ -168,6 +168,17 @@ pub(crate) struct HostHeap {
     /// resource taken and one let go, are four atomic writes to lines the
     /// recording threads share (0.2 of a core of theirs while driving).
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// With `crate::mirror`: how many mirrors had been let go when this
+    /// heap last looked for slots that show one
+    /// ([`HostHeap::follow_mirrors`]); the lock is held while it looks.
+    mirrors_gone: Mutex<u64>,
+    /// The title slots that came to show a buffer that may be a mirror's
+    /// (`crate::mirror::may_be_buffer`), by the buffer's interface pointer:
+    /// where [`HostHeap::follow_mirrors`] looks when one went. A slot
+    /// stays listed when it shows something else later; the follower looks
+    /// at what it shows now.
+    on_mirrors: Mutex<std::collections::HashMap<usize, Vec<u32>>>,
+    mirrors_seen: std::sync::atomic::AtomicU64,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1703,6 +1714,9 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            mirrors_gone: Mutex::new(crate::mirror::gone_count()),
+            on_mirrors: Mutex::new(std::collections::HashMap::new()),
+            mirrors_seen: std::sync::atomic::AtomicU64::new(crate::mirror::gone_count()),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3132,15 +3146,19 @@ impl HostHeap {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let raw = resource.as_ref().map_or(0, raw_of);
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map(raw_of) == resource.as_ref().map(raw_of) {
                 return;
             }
-            self.kept_raw[index as usize].store(resource.as_ref().map_or(0, raw_of), std::sync::atomic::Ordering::Relaxed);
+            self.kept_raw[index as usize].store(raw, std::sync::atomic::Ordering::Relaxed);
             std::mem::replace(&mut *slot, resource)
         };
+        if raw != 0 && index < self.count && crate::mirror::may_be_buffer(raw) {
+            self.on_mirrors.lock().unwrap_or_else(|e| e.into_inner()).entry(raw).or_default().push(index);
+        }
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
@@ -3502,11 +3520,135 @@ impl HostHeap {
         out
     }
 
+    /// With `crate::mirror`: a window of title memory in place was let go
+    /// since this heap last looked (the title changed a page in it, and
+    /// the next ask opens the window anew or makes a copy). The title slots
+    /// whose view shows the buffer that went are made anew here, from the
+    /// record they were made from, so that they show what the window is
+    /// now.
+    ///
+    /// At once, not left to the next draw or pass: a slot that draws read
+    /// through tables is not the pass's to make
+    /// ([`HostHeap::copied_tabled`]; the draws make the table afresh in
+    /// slots of their own), and a shader that picks it by index all the
+    /// same went on reading the pages the window had (run mc1: buffers of
+    /// mirrors gone for 2,000 frames, still shown by up to 99 slots).
+    pub(crate) fn follow_mirrors(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = crate::mirror::gone_count();
+        if self.mirrors_seen.load(Relaxed) == now || self.sampler {
+            return;
+        }
+        let mut seen = self.mirrors_gone.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::mirror::gone_count();
+        if *seen == now {
+            return;
+        }
+        let gone = crate::mirror::gone_since(*seen);
+        let started = std::time::Instant::now();
+        // The slots listed under the buffers that went; all title slots
+        // that show something, if the list of those no longer reaches
+        // back.
+        let listed: Vec<(u32, usize)> = match &gone {
+            Some(gone) => {
+                /// Buffers listed from which the list is looked through
+                /// for those no slot shows any more (mirrors that went
+                /// without the title changing a page, pointers taken for
+                /// a mirror's).
+                const MOST: usize = 8192;
+                let mut on = self.on_mirrors.lock().unwrap_or_else(|e| e.into_inner());
+                let listed = gone.iter().flat_map(|&raw| on.remove(&raw).unwrap_or_default().into_iter().map(move |index| (index, raw))).collect();
+                if on.len() > MOST {
+                    on.retain(|&raw, slots| {
+                        slots.retain(|&index| self.kept_raw[index as usize].load(Relaxed) == raw);
+                        !slots.is_empty()
+                    });
+                }
+                listed
+            }
+            None => (0..self.count).map(|index| (index, 0)).collect(),
+        };
+        let mut again = 0u64;
+        for (index, listed_on) in listed {
+            let raw = self.kept_raw[index as usize].load(Relaxed);
+            if raw == 0 || (listed_on != 0 && raw != listed_on) {
+                continue;
+            }
+            let _made = self.made.lock(index);
+            // (Listed twice, and made anew already.)
+            if listed_on != 0 && self.kept_raw[index as usize].load(Relaxed) != listed_on {
+                continue;
+            }
+            let key = self.made.get(index).unwrap_or(0);
+            match if key == 0 { None } else { view_at(key as u32, (key >> 32) as u32) } {
+                Some(view) => self.make_anew(index, &view),
+                // Made from no record any more: the next write or draw's.
+                None => {
+                    self.quick_is(index, 0);
+                    self.made.set(index, 0);
+                }
+            }
+            self.changed.put(index);
+            again += 1;
+        }
+        crate::mirror::slots_followed(again, started.elapsed().as_nanos() as u64);
+        *seen = now;
+        self.mirrors_seen.store(now, Relaxed);
+    }
+
+    /// Title slot `index`, made from `view` before, is made from it once
+    /// more, as [`HostHeap::mirror`] makes it for a draw: the host copy its
+    /// memory has now is another one. Under the slot's lock of `made`.
+    fn make_anew(&self, index: u32, view: &View) {
+        let kept = make_twinned(view, self.at(index), self.twin(index));
+        if kept.is_none() && !self.sampler {
+            null_for(view, self.at(index));
+        }
+        if kept.is_some() || !self.sampler {
+            self.put(index);
+        }
+        self.twin_made(index, kept.is_some() && twinned(view));
+        self.keep(index, kept.flatten());
+    }
+
+    /// With `crate::mirror`, under the slot's lock of `made`, after slot
+    /// `index` was made from `view`: `before` mirrors had been let go when
+    /// the making began. If one went since, and it is the one the slot was
+    /// made on (its window was found before it went), the slot is made
+    /// once more: a heap that followed the mirrors meanwhile looked at the
+    /// slot before it showed that buffer.
+    fn made_on_a_mirror_gone(&self, index: u32, view: &View, before: u64) {
+        for _ in 0..2 {
+            if crate::mirror::gone_count() == before {
+                return;
+            }
+            let raw = self.kept_raw[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if raw == 0 || crate::mirror::gone_since(before).is_some_and(|gone| !gone.contains(&raw)) {
+                return;
+            }
+            self.make_anew(index, view);
+        }
+    }
+
+    /// For `crate::mirror`'s check: how many title slots, and how many of
+    /// the slots draws' tables are made in, show one of `buffers`.
+    pub(crate) fn showing(&self, buffers: &[usize]) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let shows = |raw: &std::sync::atomic::AtomicUsize| {
+            let raw = raw.load(Relaxed);
+            raw != 0 && buffers.contains(&raw)
+        };
+        let count = self.count as usize;
+        (self.kept_raw[..count].iter().filter(|raw| shows(raw)).count() as u64, self.kept_raw[count..].iter().filter(|raw| shows(raw)).count() as u64)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.follow_mirrors();
+        let mirrors_gone = crate::mirror::gone_count();
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -3618,6 +3760,9 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
+            if !later {
+                self.made_on_a_mirror_gone(index, &view, mirrors_gone);
+            }
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
