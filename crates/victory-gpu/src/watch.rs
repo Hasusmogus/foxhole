@@ -4975,6 +4975,13 @@ mod tests {
             // SAFETY: each address is inside its committed read-write page.
             unsafe { (at as *mut u8).write_volatile(1) };
         }
+        // The last block was found a hole a moment ago, and that answer
+        // stands for `VICTORY_HOLE_CACHE_MS` ([`HOLES_KNOWN`]): a commit
+        // nobody told of shows when it is asked again.
+        if hole_cache_ms() > 0 {
+            assert_eq!(refresh(), [early / PAGE]);
+            std::thread::sleep(std::time::Duration::from_millis(hole_cache_ms() + 50));
+        }
         assert_eq!(refresh(), [early / PAGE, late / PAGE]);
     }
 
