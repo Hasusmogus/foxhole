@@ -528,7 +528,27 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
-    let there = card_room_for(size, len);
+    card_for_as(size, len, false)
+}
+
+/// Whether a title buffer under [`card_limits`]' least size gets its copy in
+/// the card's memory all the same when the title made it for unordered
+/// access (`VICTORY_CARD_SMALL_WRITTEN=1`; off by default).
+///
+/// What shaders store in a copy in the PC's memory crosses the bus. A frame
+/// of free play replayed on an RTX 5060 8 GB (2026-12-05) took 59.0 ms of
+/// the card; with the 260 title buffers of 64 KiB or less that it binds for
+/// unordered access moved to the card's memory, 17 MiB of allocations, 52.5.
+/// Every small buffer there (`VICTORY_CARD_BUFFERS_MIN_KB=1`) does the same
+/// for 197 MB more of the card.
+fn small_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SMALL_WRITTEN").is_some_and(|v| v == "1"))
+}
+
+/// [`card_for`]; with `written`, whatever [`card_limits`]' least size.
+fn card_for_as(size: u64, len: u64, written: bool) -> Option<(ID3D12Resource, u64)> {
+    let there = card_room_for(size, len, written);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -599,15 +619,18 @@ fn card_whatever_the_use(size: u64, most: u64) -> bool {
     over
 }
 
+/// Copies made for [`small_written`] since the start, and their bytes.
+static SMALL_WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Copies made by [`card_whatever_the_use`] since the start, and their bytes.
 static CARD_OVER_LINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn card_room_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+fn card_room_for(size: u64, len: u64, written: bool) -> Option<(ID3D12Resource, u64)> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if !card_size_eligible(size, len, least) {
+    if !card_size_eligible(size, len, if written { 0 } else { least }) {
         return None;
     }
     let host = host()?;
@@ -5457,6 +5480,8 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// The title made it for unordered access: shaders may write it.
+    written: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5531,11 +5556,17 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_as(resource, start, len, false);
+}
+
+/// [`register`], and whether the title made the buffer for unordered access.
+pub(crate) fn register_as(resource: usize, start: u64, len: u64, written: bool) {
     let before = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            written,
         },
     );
     // A buffer made again at the same place and address: its old copy may
@@ -5789,7 +5820,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (len >= card_limits().0 || card_all());
+        let written = entry.written && small_written();
+        let big = cards() && (len >= card_limits().0 || card_all() || written);
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5804,8 +5836,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size, len) {
+        let (buffer, card) = match card_for_as(size, len, written) {
             Some((on_card, reserved_bytes)) => {
+                if written && len < card_limits().0 {
+                    let n = SMALL_WRITTEN[0].fetch_add(1, Ordering::Relaxed) + 1;
+                    let bytes = SMALL_WRITTEN[1].fetch_add(size, Ordering::Relaxed) + size;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            "small title buffers made for unordered access with their copy in the card's memory \
+                             (VICTORY_CARD_SMALL_WRITTEN=1): {n} so far, {} KiB",
+                            bytes >> 10
+                        );
+                    }
+                }
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
