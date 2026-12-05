@@ -319,6 +319,7 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
             "id" => value.split_once("..").is_some_and(|(a, b)| {
                 (a.parse().unwrap_or(0)..b.parse().unwrap_or(u32::MAX)).contains(&r.id)
             }),
+            "ids" => value.split(',').any(|id| id.trim().parse() == Ok(r.id)),
             _ => r.name.contains(value),
         };
         is != no
@@ -821,10 +822,22 @@ impl Player {
                 .filter(|id| !textures.contains(id))
                 .collect()
         };
+        // With `only`: a heap moves if every buffer placed in it is chosen.
+        let all_chosen: HashSet<u32> = {
+            let mut heaps: HashMap<u32, bool> = HashMap::new();
+            for r in &self.frame.resources {
+                if let Place::Placed { heap, .. } = r.place {
+                    let all = heaps.entry(heap).or_insert(true);
+                    *all = *all && chosen(r, only);
+                }
+            }
+            heaps.into_iter().filter_map(|(heap, all)| all.then_some(heap)).collect()
+        };
+        let heap_moves = |id: u32| used_by_buffers_only.contains(&id) && (only.is_empty() || all_chosen.contains(&id));
         for h in &self.frame.heaps {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: props(&h.props, heap_moves(h.id)),
                 Alignment: h.alignment,
                 Flags: replay_heap_flags(h.flags),
             };
@@ -844,6 +857,14 @@ impl Player {
             if moved && let Place::Committed { props, .. } = &r.place {
                 let seen = gpu::seen(props);
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
+                *m = (m.0 + 1, m.1 + r.desc.width);
+            }
+            if is_buffer
+                && let Place::Placed { heap, .. } = &r.place
+                && heap_moves(*heap)
+                && let Some(of) = self.frame.heaps.iter().find(|of| of.id == *heap)
+            {
+                let m = moves.entry(format!("placed, {:?}", gpu::seen(&of.props))).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
             let desc = replay_resource_desc(&r.desc);
