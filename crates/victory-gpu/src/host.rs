@@ -10402,6 +10402,7 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            crate::shadow::class_line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if wc_left > 0.0 {
                 tracing::info!(

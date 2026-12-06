@@ -177,3 +177,37 @@ median frame time over runs of 240 s or more):
 
 Logs to keep when something fails: the terminal output, `PROTON_LOG=1`'s file, and
 with the diagnostics build a run with `VICTORY_LOG=info`.
+
+## Off by default: shader writes copied back by memory class
+
+What shaders write into the title's buffers is normally copied back into title
+memory. These switches leave it on the host side for the kinds of memory the
+title's CPU does not read. Nothing here is on unless set, and
+`scripts/play-proton.sh` does not set any of it.
+
+| Switch | Meaning |
+|---|---|
+| `VICTORY_UNIFIED_BACK=<classes>` | Copy back only in these classes: `wc`, `coherent`, `noncoherent`, `gpu-ro`, `cpu-only`, `unknown` (comma list; unset or `all`: every class, as before) |
+| `VICTORY_WC_PIECES=1` or `2` | The write-combined size rule also takes the write-combined pieces of mixed copies (`2`: in the card's memory or not) |
+| `VICTORY_WC_NO_BACK_PC=1` | The size rule also takes copies in the PC's memory |
+| `VICTORY_WC_NO_BACK_MIN_BYTES=<n>` | The size rule's floor in bytes (takes precedence over `..._MIN_KB`) |
+| `VICTORY_UNIFIED_ALIAS=0`, `VICTORY_UNIFIED_ALIAS_MAX=<bytes>` | A piece another host copy also holds is copied back whatever its class, for copies below 1 MiB; `0` turns that off (faces break without it) |
+| `VICTORY_UNIFIED_STATS=1` | A line per interval: MB written per class, copied back, left |
+
+The set that was measured (RTX 5060 8 GB, Proton, 2026-12-06, a fixed scene of
+150 s, eight runs with it and about twenty without):
+
+    VICTORY_UNIFIED_BACK=wc,coherent,cpu-only,unknown VICTORY_WC_PIECES=2
+    VICTORY_WC_NO_BACK_PC=1 VICTORY_WC_NO_BACK_MIN_BYTES=1024
+
+- Compare passes fell from about 91 to 34 a frame, the bytes copied back from
+  143 MB to about 70 MB a frame.
+- Frame time: 1.1 ms lower in the first three runs, no difference in the next
+  four. On this card the frame is bound by the card, so little of it shows.
+- Picture: exposure and faces were right in all eight runs. One of the eight
+  showed bright green patches along a far shore for most of the run; none of the
+  runs without the set did. Whether the set caused it is not known, which is why
+  it is off.
+
+The layer does not see the title's `VirtualProtect`, so a range keeps the class
+it was allocated with.

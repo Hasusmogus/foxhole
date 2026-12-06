@@ -114,7 +114,12 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its
+            // protection may differ from the whole's (the GPU's bits on
+            // split parts of one pool): the memory classes keep it.
+            if !base.is_null() {
+                victory_gpu::title_memory_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -179,6 +184,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // How each processor reaches it (`VICTORY_UNIFIED_BACK`'s memory classes).
+    if !at.is_null() {
+        victory_gpu::title_memory_protection(at as usize, size, asked);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
