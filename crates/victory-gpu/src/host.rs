@@ -10482,7 +10482,8 @@ impl Meter {
                     textures the title fills {} alive {} MB (in blocks {} MB, {} MB of the blocks free), \
                     their levels given on demand {} MB; textures the host renders to or writes {} alive {} MB; \
                     card copies of title buffers {} MB and their before twins {} MB; \
-                    since the start {} textures the title fills let go as idle ({} MB); \
+                    since the start {} textures the title fills let go as idle ({} MB), \
+                    {} made again after that ({} MB); \
                     {} made again elsewhere ({} MB) to empty blocks, {} blocks given back, {} given up (VICTORY_TEXTURE_COMPACT)",
                     mb(card[1]),
                     mb(card[0]),
@@ -10497,6 +10498,8 @@ impl Meter {
                     mb(twins),
                     kinds[2],
                     mb(kinds[3]),
+                    kinds[4],
+                    mb(kinds[5]),
                     crate::resource::COMPACTED[0].load(Ordering::Relaxed),
                     mb(crate::resource::COMPACTED[1].load(Ordering::Relaxed)),
                     crate::pool::DRAINED[0].load(Ordering::Relaxed),
