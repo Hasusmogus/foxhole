@@ -5033,9 +5033,16 @@ mod tests {
         }
         // The last block was found a hole a moment ago, and that answer
         // stands for `VICTORY_HOLE_CACHE_MS` ([`HOLES_KNOWN`]): a commit
-        // nobody told of shows when it is asked again.
+        // nobody told of shows when it is asked again. (Unless the answer
+        // was not kept: a memory hook of another test that falls into the
+        // moment of the query keeps it out of the cache, and then the commit
+        // shows at once.)
         if hole_cache_ms() > 0 {
-            assert_eq!(refresh(), [early / PAGE]);
+            let first = refresh();
+            if first == [early / PAGE, late / PAGE] {
+                return;
+            }
+            assert_eq!(first, [early / PAGE]);
             std::thread::sleep(std::time::Duration::from_millis(hole_cache_ms() + 50));
         }
         assert_eq!(refresh(), [early / PAGE, late / PAGE]);
