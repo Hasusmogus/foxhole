@@ -510,9 +510,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -822,6 +822,13 @@ pub(crate) fn note_miss(note: MissNote) {
     );
 }
 
+/// Whether `role`'s compute shaders read `depth : register(t0)` (root parameter 1).
+/// The radiance and air roles have only an image UAV, which is not a valid
+/// descriptor for this SRV range even when their shaders leave it unused.
+fn binds_depth(role: Role) -> bool {
+    matches!(role, Role::Resolve | Role::Miss)
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -887,10 +894,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
-        // Only the resolve reads depth. The radiance and air roles have
-        // only an image UAV, which is not a valid descriptor for this SRV
-        // range even when their shaders leave the range unused.
-        if role == Role::Resolve {
+        // Both Resolve and Miss run `place` / `gather` (and `raise` / `reflect_light`),
+        // which read `depth : register(t0)`. Radiance and Air have only an image UAV.
+        if binds_depth(role) {
             l.SetComputeRootDescriptorTable(1, views.depth);
         }
         l.SetComputeRootDescriptorTable(2, views.image);
@@ -1071,10 +1077,26 @@ mod tests {
             ("KEEP", s!("mean")),
             ("AIR", s!("clear_air")),
             ("MARCH", s!("clear_march")),
+            ("REFLECT", s!("reflect_light")),
             ("RAISE", s!("raise")),
         ] {
             crate::host::compile(&format!("#define {part}\n#define CLEAN\n{SOURCE}"), entry, s!("cs_5_1")).expect(part);
         }
+    }
+
+    #[test]
+    fn hlsl_source_avoids_isnan_and_isinf_for_wine_compiler() {
+        assert!(!SOURCE.contains("isnan("), "Wine's d3dcompiler_47 lacks isnan(); use exponent-bit test");
+        assert!(!SOURCE.contains("isinf("), "Wine's d3dcompiler_47 lacks isinf(); use exponent-bit test");
+    }
+
+    #[test]
+    fn depth_binding_matches_roles_that_read_depth() {
+        assert!(binds_depth(Role::Resolve));
+        assert!(binds_depth(Role::Miss));
+        assert!(!binds_depth(Role::Radiance));
+        assert!(!binds_depth(Role::Air));
+        assert!(!binds_depth(Role::March));
     }
 
     /// Run explicitly with diagnostics, VICTORY_D3D12_DEBUG=1,
