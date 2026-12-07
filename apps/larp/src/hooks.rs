@@ -1596,6 +1596,9 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
 /// The title's upscaler pick as it was, and where its caps are.
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
+/// The pick is detoured alone ([`upscaler_pick_alone`]): no host upscaler
+/// answers FidelityFX in this run.
+static PICK_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
@@ -1610,9 +1613,64 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let host = larp_hle::dlss::answers();
+    let answered = if picked == 6 && caps & 0x40 != 0 && host {
+        7
+    } else if picked == 7 && PICK_ALONE.load(Ordering::Relaxed) {
+        // FidelityFX with nothing to answer it (the title as a Series S in
+        // a run without a host upscaler): its compute shaders do not
+        // translate and the picture would be black. With a host upscaler
+        // in the run its imports are ours and one that is ready answers,
+        // whatever the settings say (`larp_gpu::dlss` `create_context`).
+        6
+    } else {
+        picked
+    };
     larp_hle::dlss::mode_picked(picked, answered);
     answered
+}
+
+/// Whether the title's pick of FidelityFX is answered with its own upscaler
+/// in a run without a host upscaler ([`upscaler_pick_alone`]): yes, unless
+/// `LARP_OWN_UPSCALER_PICK=0` (the title's pick as it is).
+/// After foxhole's `VICTORY_UPSCALER=6` (victory-loader `resolution.rs`).
+fn own_for_fidelityfx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OWN_UPSCALER_PICK").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Detours the title's upscaler pick alone, for a run in which no host
+/// upscaler answers ([`upscaler_mode`] was not called or placed nothing at
+/// the pick): [`upscaler_mode_picked`] then turns FidelityFX into the
+/// title's own upscaler. False if not placed, which leaves the pick as it
+/// was. Call before the title runs.
+pub fn upscaler_pick_alone(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if PICK_MODE.load(Ordering::Acquire) != 0 || !own_for_fidelityfx() {
+        return false;
+    }
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            PICK_ALONE.store(true, Ordering::Relaxed);
+            println!(
+                "dlss           no host upscaler answers: where the title picks FidelityFX (as a Series S) its own \
+                 upscaler is answered instead (LARP_OWN_UPSCALER_PICK=0: the title's pick as it is)"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}; as a Series S the title keeps \
+                 FidelityFX, which nothing answers",
+                f.rva
+            );
+            false
+        }
+    }
 }
 
 /// The title's viewport records, as addresses ([`camera_source`]).

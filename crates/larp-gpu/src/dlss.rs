@@ -56,7 +56,9 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
+/// `LARP_UPSCALER=off` leaves the title's own; only its pick is detoured
+/// then, as in any run without a host upscaler (`apps/larp` `hooks.rs`
+/// `upscaler_pick_alone`: FidelityFX, a Series S's pick, has no answer).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
@@ -1004,11 +1006,20 @@ pub fn prepare() -> Result<String, String> {
 /// The title's mode pick went through the detour: `picked` is what the
 /// title's function gave, `answered` what the title is told.
 pub fn mode_picked(picked: u32, answered: u32) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if picked != answered && !SAID.swap(true, Relaxed) {
-        tracing::debug!(picked, answered, "upscaler: the title's mode pick answered with FidelityFX in place of its own, run by DLSS or FSR");
+    static SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let own = answered == 6;
+    if picked != answered && !SAID[usize::from(own)].swap(true, Relaxed) {
+        if own {
+            tracing::info!(
+                picked,
+                answered,
+                "upscaler: the title picked FidelityFX and no host upscaler answers it: its own upscaler is answered instead"
+            );
+        } else {
+            tracing::debug!(picked, answered, "upscaler: the title's mode pick answered with FidelityFX in place of its own, run by DLSS or FSR");
+        }
     }
-    FORCED.fetch_add(u64::from(picked != answered), Relaxed);
+    FORCED.fetch_add(u64::from(picked != answered && !own), Relaxed);
 }
 
 /// A DLSS feature and the parameter map it is evaluated with. Released

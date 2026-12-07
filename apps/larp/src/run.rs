@@ -359,10 +359,10 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
-fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+fn host_upscaler(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     use larp_hle::dlss;
     if !dlss::wanted() {
-        return Ok(());
+        return Ok(false);
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
@@ -371,7 +371,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
         not_used("no hooks for this build (the upscaler's pick)");
-        return Ok(());
+        return Ok(false);
     };
     let imports = [
         ("ffxCreateContext", dlss::create_context as *const () as usize),
@@ -381,7 +381,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
-        return Ok(());
+        return Ok(false);
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
@@ -404,7 +404,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
-        return Ok(());
+        return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is
@@ -413,7 +413,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    let placed = crate::hooks::upscaler_mode(image.base(), &mode);
+    if placed {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -421,6 +422,21 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+    }
+    Ok(placed)
+}
+
+/// The host upscalers ([`host_upscaler`]), and where none answers (none is
+/// there, `LARP_UPSCALER=off`, a hook not placed) the title's pick alone:
+/// as a Series S the title picks FidelityFX, whose compute shaders are not
+/// DXIL and do not translate, so with nothing to answer it the picture
+/// stays black; its own upscaler, the one it picks as a Series X, is
+/// answered in its place (`crate::hooks::upscaler_pick_alone`).
+fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+    if !host_upscaler(hash, image)?
+        && let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode)
+    {
+        crate::hooks::upscaler_pick_alone(image.base(), &mode);
     }
     Ok(())
 }
