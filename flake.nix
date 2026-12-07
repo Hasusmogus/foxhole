@@ -1,46 +1,33 @@
 {
-  description = "VIctory — build the Windows executable on NixOS";
+  description = "Self-contained Linux build and Proton/Wine runtime environment for larp";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   };
 
-  outputs =
-    {
-      nixpkgs,
-      rust-overlay,
-      ...
-    }:
+  outputs = { self, nixpkgs }:
     let
-      # The only supported development platform: the toolchain in
-      # rust-toolchain.toml cross-builds x86_64-pc-windows-msvc.
       system = "x86_64-linux";
-      pkgs = import nixpkgs {
-        inherit system;
-        overlays = [ (import rust-overlay) ];
-      };
+      pkgs = import nixpkgs { inherit system; };
     in
     {
-      devShells.${system}.default = pkgs.mkShellNoCC {
-        packages = with pkgs; [
-          # Same channel, components and windows target as rustup would use.
-          (rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
-          # The Fedora instructions in docs/linux.md, in one shell:
-          # cargo-xwin fetches the Windows SDK/CRT into ~/.cache/cargo-xwin.
-          cargo-xwin
-          clang
-          llvm
-          lld
-          git
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [
+          pkgs.cargo-xwin
+          # Unwrapped clang avoids injecting Linux glibc headers into clang-cl while
+          # keeping stdenv.cc (cc) intact for host build.rs and proc-macro crates.
+          pkgs.llvmPackages_latest.clang-unwrapped
+          pkgs.llvmPackages_latest.lld
+          pkgs.llvmPackages_latest.llvm
+          pkgs.directx-shader-compiler
+          pkgs.umu-launcher
+          pkgs.winetricks
+          pkgs.cabextract
+          pkgs.curl
         ];
 
         shellHook = ''
-          echo "VIctory: cargo xwin build --release --locked -p victory --target x86_64-pc-windows-msvc"
-          echo "Tests:   cargo test --locked -p victory-core -p victory-formats -p victory-pipeline -p victory-shader -p victory-game -p xtask"
+          export RUSTUP_TOOLCHAIN="''${RUSTUP_TOOLCHAIN:-1.98.1}"
         '';
       };
     };

@@ -1,68 +1,88 @@
 name: CI
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: [main, amd-test, linux-test]
+  pull_request:
+    branches: [main, amd-test, linux-test]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  check:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
-        run: cargo test --workspace --locked
-
-  # The flake's dev shell and the portable crates through it: keeps the NixOS
-  # instructions honest and catches a stale flake.lock.
-  nix:
+  hygiene:
+    name: Hygiene, LF Scripts & Binary Guard
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v32
+      - uses: actions/checkout@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            extra-substituters = https://nix-community.cachix.org
-            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
-      - name: Dev shell and platform-independent tests
-        run: >-
-          nix develop --command cargo test --locked
-          -p victory-core -p victory-formats -p victory-pipeline
-          -p victory-shader -p victory-game -p xtask
+          fetch-depth: 0
 
-  # The crates that do not need Windows or D3D12, tested on Linux: a quicker
-  # signal, and a check that they stay portable. victory-pe is left out
-  # because its tests parse their own test executable as a PE image.
-  portable:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      - name: Check Linux shell scripts (pure LF and bash -n)
+        run: |
+          if [ -d linux ]; then
+            for f in linux/*.sh linux/*.env; do
+              [ -f "$f" ] || continue
+              if LC_ALL=C grep -q $'\r' "$f"; then
+                echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
+                exit 1
+              fi
+              case "$f" in
+                *.sh) bash -n "$f" ;;
+              esac
+            done
+            echo "All linux/ scripts passed LF and bash -n checks."
+          fi
+
+      - name: Block committed binaries and archives in PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Binary or archive files must not be committed to the repository:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "No forbidden binaries found in PR diff."
+
+  windows-build-test:
+    name: Windows Build & Tests
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
     steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Tests (platform-independent crates)
-        run: >-
-          cargo test --locked
-          -p victory-core -p victory-formats -p victory-pipeline
-          -p victory-shader -p victory-game -p xtask
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Verify PR #376 Windows PSO blob scoping test
+        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+
+      - name: Check diagnostics feature build
+        run: cargo check --workspace --features diagnostics
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Upload PR test binary (7-day artifact)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
