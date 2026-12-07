@@ -186,6 +186,21 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// A category with a budget up to this keeps the title's under a lowered
+/// pool budget: the small categories hold what has one size whatever the
+/// card (with all ten lowered in the pool's ratio, to 1,500 or 2,000 of
+/// 3,977 MB, the map the title opens in a car never loaded and the screen
+/// stayed grey; it loaded in a run with the title's budgets). The large
+/// one (1,029 MB as a Series S) is what a smaller card needs lowered.
+/// `LARP_STREAM_SCALE_ALL=1` lowers all ten, as before.
+const SMALL_CATEGORY: u64 = 128 << 20;
+
+fn scale_all() -> bool {
+    static ALL: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_STREAM_SCALE_ALL").is_ok_and(|v| v.trim() == "1"));
+    *ALL
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
@@ -210,7 +225,11 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = if c[0] <= SMALL_CATEGORY && !scale_all() {
+                c[0]
+            } else {
+                ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+            };
             at.write_volatile(c[1]);
         }
     }

@@ -158,8 +158,16 @@ impl Pending {
         static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var("LARP_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
         });
+        // Of the cached compute pipelines, those a dispatch of an earlier
+        // run asked for are made here all the same ([`used_compute`]): the
+        // workers make them side by side in the menu's hold, where a title
+        // thread would make each alone at its first dispatch.
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
-            && (!self.computes() || (*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()));
+            && (!self.computes()
+                || (*DEFER_COMPUTE
+                    && HEARTBEAT.load(Ordering::Relaxed) != 0
+                    && waits_for_all()
+                    && !used_compute::known(&self.key)));
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -340,10 +348,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
+        if p.computes() {
+            // The next start with `LARP_DEFER_CACHED_COMPUTE=1` makes it ahead.
+            used_compute::note(&p.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1582,6 +1595,71 @@ const PRELOAD_FLUSH_S: u64 = 120;
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
 fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+}
+
+/// The compute pipelines a dispatch of some run asked for, kept across runs
+/// beside the blobs (`used-compute.txt`, a key a line).
+///
+/// The title creates each of its 2,689 compute pipelines before its world,
+/// and a session dispatches with a part of them. Made and kept, all of them
+/// hold card memory the layer's budget does not see: in runs as a Series S
+/// on an 8 GB card (RTX 5060, Proton, driver 620.73) the card's use outside
+/// the layer's pools was 1,438 MB with all made and 634 MB with those made
+/// that the scene dispatched with, and the first is what took the card to
+/// its end at the world's load. With `LARP_DEFER_CACHED_COMPUTE=1` none is
+/// made ahead, and the title's threads then make each alone at its first
+/// dispatch: the world's load took over ten minutes so (1,853 pipelines).
+/// So the ones a dispatch asked for are noted here, and a later start with
+/// that switch makes those ahead, on the workers, and leaves the others to
+/// their first dispatch.
+mod used_compute {
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    const FILE: &str = "used-compute.txt";
+
+    struct Used {
+        keys: HashSet<String>,
+        file: Option<std::fs::File>,
+    }
+
+    fn used() -> &'static Mutex<Used> {
+        static USED: OnceLock<Mutex<Used>> = OnceLock::new();
+        USED.get_or_init(|| {
+            let path = super::super::blobs::dir().map(|dir| dir.join(FILE));
+            let keys: HashSet<String> = path
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default();
+            let file = path.and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok());
+            tracing::info!(
+                known = keys.len(),
+                kept = file.is_some(),
+                "pipelines: compute pipelines earlier runs dispatched with (made ahead with LARP_DEFER_CACHED_COMPUTE=1)"
+            );
+            Mutex::new(Used { keys, file })
+        })
+    }
+
+    /// Whether a dispatch of this run or an earlier one asked for the
+    /// compute pipeline with `key`.
+    pub(super) fn known(key: &str) -> bool {
+        used().lock().unwrap_or_else(|e| e.into_inner()).keys.contains(key)
+    }
+
+    /// A dispatch asked for the compute pipeline with `key`.
+    pub(super) fn note(key: &str) {
+        let mut used = used().lock().unwrap_or_else(|e| e.into_inner());
+        if used.keys.insert(key.to_owned())
+            && let Some(file) = &mut used.file
+            && file.write_all(format!("{key}\n").as_bytes()).is_err()
+        {
+            // Not kept from here on: the next start makes fewer ahead.
+            used.file = None;
+        }
+    }
 }
 
 #[cfg(test)]
