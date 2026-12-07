@@ -1622,7 +1622,17 @@ mod host {
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                    let pad = convert(&state.Gamepad);
+                    let mut pad = convert(&state.Gamepad);
+                    // The scripted keys (`LARP_KEYS`) also press the first
+                    // pad's buttons, by the stand-in pad's table: with a
+                    // real pad connected the title listens to the pad.
+                    if slot == 0 {
+                        for vk in scripted() {
+                            if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                                pad.buttons |= button;
+                            }
+                        }
+                    }
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
                     return Some(pad);
                 }
@@ -1665,9 +1675,71 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    /// Debugging aid: `LARP_KEYS=<seconds>:<key>,...` holds each key for
+    /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
+    /// time), with or without focus. A key is a letter, a digit, or
+    /// `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right` (the
+    /// stand-in pad's table maps them to buttons).
+    ///
+    /// `LARP_KEYS_UNTIL=<file>`: no scripted key is pressed once that file
+    /// is there (a script that presses Enter until the world draws makes it
+    /// then, and the run needs nobody at the keyboard). Looked for only
+    /// while a key of the script is due.
+    ///
+    /// From foxhole's `VICTORY_KEYS` (victory-hle `gameinput.rs`).
+    fn scripted() -> Vec<u8> {
+        use std::sync::LazyLock;
+        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
+            let list = std::env::var("LARP_KEYS").unwrap_or_default();
+            let keys = list.split(',').filter_map(|entry| {
+                let (at, key) = entry.split_once(':')?;
+                let vk = match key.trim() {
+                    "Enter" => 0x0D,
+                    "Esc" => 0x1B,
+                    "Tab" => 0x09,
+                    "Back" => 0x08,
+                    "Up" => 0x26,
+                    "Down" => 0x28,
+                    "Left" => 0x25,
+                    "Right" => 0x27,
+                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
+                    _ => return None,
+                };
+                let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
+                let (from, to) = match at.split_once('-') {
+                    Some((from, to)) => (time(from)?, time(to)?),
+                    None => (time(at)?, time(at)? + Duration::from_millis(200)),
+                };
+                Some((from, to, vk))
+            });
+            let keys: Vec<_> = keys.collect();
+            if !keys.is_empty() {
+                tracing::info!(keys = keys.len(), "LARP_KEYS: scripted keys, pressed with or without focus");
+            }
+            (Instant::now(), keys)
+        });
+        static UNTIL: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("LARP_KEYS_UNTIL").filter(|v| !v.is_empty()).map(Into::into));
+        static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (start, keys) = &*SCRIPT;
+        if keys.is_empty() || OVER.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let now = start.elapsed();
+        let down: Vec<u8> =
+            keys.iter().filter(|&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk).collect();
+        if !down.is_empty() && UNTIL.as_ref().is_some_and(|file| file.exists()) {
+            OVER.store(true, Ordering::Relaxed);
+            tracing::info!("LARP_KEYS: the file of LARP_KEYS_UNTIL is there, no more scripted keys");
+            return Vec::new();
+        }
+        down
+    }
+
+    /// Keys held down while our process has focus, none without it; the
+    /// scripted keys ([`scripted`]) either way.
     pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
+        let mut down = scripted();
         if focused() {
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08).
