@@ -1605,6 +1605,13 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    // nvngx_dlssg.dll 310.2.1 names this; set in every run in which its
+    // generated frames were seen to be right. Whether it is needed beside
+    // the queue and the allocator below is not known:
+    // `LARP_DLSSG_ASYNC_INIT=1` leaves it out.
+    if std::env::var("LARP_DLSSG_ASYNC_INIT").as_deref() != Ok("1") {
+        map.set_u32(c"DLSSG.SynchronousInit", 1);
+    }
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
@@ -1635,6 +1642,35 @@ struct Evaluation<'a> {
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+    /// The host's graphics queue, an allocator and an event of NGX's own
+    /// ([`ngx_queue`]).
+    queue: *const c_void,
+    allocator: *const c_void,
+    event: *const c_void,
+}
+
+/// The queue the evaluation's list goes to, with an allocator and an event
+/// kept for NGX alone for the rest of the run (it may reset the allocator).
+fn ngx_queue(host: &Host) -> (*const c_void, *const c_void, *const c_void) {
+    static OWN: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    let own = *OWN.get_or_init(|| {
+        // SAFETY: plain object creation.
+        let allocator: ID3D12CommandAllocator =
+            unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()?;
+        // SAFETY: as above.
+        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+        let raw = allocator.as_raw() as usize;
+        std::mem::forget(allocator);
+        Some((raw, event.0 as usize))
+    });
+    match own {
+        Some((allocator, event)) => (
+            host.graphics_queue().as_raw().cast_const(),
+            allocator as *const c_void,
+            event as *const c_void,
+        ),
+        None => (std::ptr::null(), std::ptr::null(), std::ptr::null()),
+    }
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -1650,6 +1686,23 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
+    // nvngx_dlssg.dll 310.2.1 (the one NVIDIA's Linux driver ships for
+    // Wine) returns InvalidParameter from every evaluation, without a line
+    // of its own, unless it is given the queue and an allocator (or its
+    // set of sync callbacks); what its log says before that (cached sizes
+    // of zero, "Re-initializing") only follows from it.
+    // And this, read with a default of 0: without it 310.2.1 answers
+    // success and writes nothing to the generated picture (it stays black).
+    map.set_u32(c"DLSSG.EnableInterp", 1);
+    // And that the list it is given is open: it submits the list itself
+    // between its steps (close, execute, reset on `DLSSG.CmdAlloc`), and
+    // with this left out (read as 0) it skips the close and executes an
+    // open list, which removes the device (vkd3d-proton: "Command list is
+    // in recording state").
+    map.set_u32(c"DLSSG.IsRecording", 1);
+    map.set_pointer(c"DLSSG.CmdQueue", e.queue);
+    map.set_pointer(c"DLSSG.CmdAlloc", e.allocator);
+    map.set_pointer(c"DLSSG.FenceEvent", e.event);
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
@@ -1702,7 +1755,15 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
+    // The picture's own extent, and the same for the colour without the
+    // interface: nvngx_dlssg.dll 310.2.1 (the one NVIDIA's Linux driver
+    // ships for Wine) takes an extent left out as (0, 0) and refuses every
+    // evaluation with InvalidParameter ("BackbufferExtent should be
+    // constant for the lifetime of the feature. (0, 0) != (1920, 1080)").
+    let picture = [e.pictures.made_for.0, e.pictures.made_for.1];
     for (base, size, used) in [
+        ([c"DLSSG.BackbufferSubrectBaseX", c"DLSSG.BackbufferSubrectBaseY"], [c"DLSSG.BackbufferSubrectWidth", c"DLSSG.BackbufferSubrectHeight"], picture),
+        ([c"DLSSG.HUDLessSubrectBaseX", c"DLSSG.HUDLessSubrectBaseY"], [c"DLSSG.HUDLessSubrectWidth", c"DLSSG.HUDLessSubrectHeight"], picture),
         ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
         ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], inputs.render),
     ] {
@@ -2150,7 +2211,11 @@ pub(crate) fn present(
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        let (queue, allocator, event) = ngx_queue(host);
                         let evaluation = Evaluation {
+                            queue,
+                            allocator,
+                            event,
                             feature: ngx,
                             pictures: &pictures,
                             inputs: &inputs,

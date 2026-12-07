@@ -8986,6 +8986,12 @@ impl Host {
         true
     }
 
+    /// The host's graphics queue, for NGX's frame generation, which asks
+    /// for the queue its list goes to (`DLSSG.CmdQueue`).
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
+    }
+
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
