@@ -219,6 +219,12 @@ fn made() -> Option<&'static Ready> {
 
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    // `LARP_RT_OFF` (set to anything): the path of a card without ray
+    // tracing, to see what host ray tracing costs in memory and time.
+    if std::env::var_os("LARP_RT_OFF").is_some() {
+        tracing::warn!("host ray tracing: LARP_RT_OFF is set, taken as a card without ray tracing");
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
